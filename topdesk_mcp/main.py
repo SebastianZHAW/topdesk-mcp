@@ -360,14 +360,19 @@ def topdesk_get_incident_actions(incident_id: str) -> list:
     )
 
 @mcp.tool()
-def topdesk_delete_incident_action(incident_id: str, action_id: str) -> dict:
+def topdesk_delete_incident_action(incident_id: str, action_id: str) -> str:
     """Delete a specific action (ie, reply/comment) for a TOPdesk incident.
 
     Parameters:
         incident_id: The UUID or incident number of the TOPdesk incident.
         action_id: The ID of the action to delete.
+
+    Returns "Success" if the action was deleted.
     """
-    return topdesk_client.incident.action.delete(incident=incident_id, actions_id=action_id)
+    result = topdesk_client.incident.action.delete(incident=incident_id, actions_id=action_id)
+    if result != "Success":
+        raise RuntimeError(result)
+    return result
 
 ################
 # PERSONS

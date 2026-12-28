@@ -4,6 +4,7 @@ import json
 import pytest
 import requests
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 from urllib.parse import urlparse
 from topdesk_mcp import _topdesk_sdk
 
@@ -12,10 +13,14 @@ REASON = "0a1b2c3d-7777-8888-9999-444455556666"
 NUMBER = "I2401-001"
 INCIDENT = {"id": UUID, "number": NUMBER, "briefDescription": "Printer is broken"}
 INCIDENT_PATHS = [(NUMBER, "/tas/api/incidents/number/" + NUMBER), (UUID, "/tas/api/incidents/id/" + UUID)]
+PAGE = [{"id": "1"}, {"id": "2"}]
 
 
 class FakeTopdesk:
-    """Stands in for the network: records every request and returns the prepared answers, the last one repeatedly."""
+    """
+    Stands in for the network: records every request and returns the prepared answers, the last one repeatedly.
+    An answer is a status code with a body, or a function that returns both.
+    """
 
     def __init__(self):
         self.answers = []
@@ -24,7 +29,8 @@ class FakeTopdesk:
     def send(self, request):
         body = json.loads(request.body) if request.body else None
         self.requests.append((request.method, urlparse(request.url).path, body))
-        status_code, body = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        status_code, body = answer() if callable(answer) else answer
         response = requests.Response()
         response.status_code = status_code
         response.url = request.url
@@ -60,16 +66,21 @@ def call_tool(monkeypatch):
     return call
 
 
-class TestChangeStatus:
-    @pytest.mark.parametrize("tool, arguments, action, body", [
-        ("topdesk_escalate_incident", {'reason_id': REASON}, "escalate", {"id": REASON}),
-        ("topdesk_deescalate_incident", {'reason_id': REASON}, "deescalate", {"id": REASON}),
-        ("topdesk_archive_incident", {}, "archive", {}),
+class TestChanges:
+    @pytest.mark.parametrize("tool, arguments, method, path, body", [
+        ("topdesk_escalate_incident", {'incident_id': NUMBER, 'reason_id': REASON},
+         "PUT", "incidents/number/{}/escalate".format(NUMBER), {"id": REASON}),
+        ("topdesk_deescalate_incident", {'incident_id': NUMBER, 'reason_id': REASON},
+         "PUT", "incidents/number/{}/deescalate".format(NUMBER), {"id": REASON}),
+        ("topdesk_archive_incident", {'incident_id': NUMBER}, "PUT", "incidents/number/{}/archive".format(NUMBER), {}),
+        ("topdesk_archive_person", {'person_id': UUID}, "PUT", "persons/id/{}/archive".format(UUID), {}),
+        ("topdesk_register_timespent_on_incident", {'incident_id': NUMBER, 'time_spent': 15},
+         "POST", "incidents/number/{}/timespent".format(NUMBER), {"timeSpent": 15}),
     ])
-    def test_tool_sends_the_request(self, topdesk, call_tool, tool, arguments, action, body):
-        topdesk.answers = [(200, INCIDENT)]
-        assert call_tool(tool, incident_id=NUMBER, **arguments) == INCIDENT
-        assert topdesk.requests == [("PUT", "/tas/api/incidents/number/{}/{}".format(NUMBER, action), body)]
+    def test_tool_sends_the_request(self, topdesk, call_tool, tool, arguments, method, path, body):
+        topdesk.answers = [(200, {"id": UUID})]
+        assert call_tool(tool, **arguments) == {"id": UUID}
+        assert topdesk.requests == [(method, "/tas/api/" + path, body)]
 
     # The reason is optional in the API: TOPdesk uses its default reason, if there is one.
     @pytest.mark.parametrize("reason_id, body", [(None, {}), (REASON, {"id": REASON})])
@@ -79,6 +90,23 @@ class TestChangeStatus:
         topdesk.answers = [(200, INCIDENT)]
         assert getattr(client.incident, action)(incident, reason_id) == INCIDENT
         assert topdesk.requests == [("PUT", "{}/{}".format(path, action), body)]
+
+    @pytest.mark.parametrize("reason_id, body", [(None, {}), (REASON, {"id": REASON})])
+    @pytest.mark.parametrize("kind", ["person", "operator", "operatorgroup"])
+    def test_reason_is_optional_for_other_records(self, topdesk, client, kind, reason_id, body):
+        topdesk.answers = [(200, {"id": UUID})]
+        assert getattr(client, kind).archive(UUID, reason_id) == {"id": UUID}
+        assert topdesk.requests == [("PUT", "/tas/api/{}s/id/{}/archive".format(kind, UUID), body)]
+
+    def test_deleted_action_is_reported_as_success(self, topdesk, call_tool):
+        topdesk.answers = [(204, None)]
+        assert call_tool("topdesk_delete_incident_action", incident_id=NUMBER, action_id=UUID) == {'result': "Success"}
+        assert topdesk.requests == [("DELETE", "/tas/api/incidents/number/{}/actions/{}".format(NUMBER, UUID), None)]
+
+    def test_refused_deletion_is_reported_as_error(self, topdesk, call_tool):
+        topdesk.answers = [(403, [{"message": "No permission"}])]
+        with pytest.raises(ToolError, match="'topdesk_delete_incident_action': Forbidden"):
+            call_tool("topdesk_delete_incident_action", incident_id=NUMBER, action_id=UUID)
 
 
 class TestUnknownIncident:
@@ -126,12 +154,6 @@ class TestNoContent:
         overview = call_tool("topdesk_get_complete_incident_overview", incident_id=NUMBER)
         assert overview == {'incident': INCIDENT, 'progress_trail': [], 'attachments': []}
 
-    def test_empty_last_page_keeps_the_earlier_pages(self, topdesk, client):
-        first_page = [{"id": "1"}, {"id": "2"}]
-        topdesk.answers = [(206, first_page), (204, None)]
-        assert client.incident.action.get_list(NUMBER) == first_page
-        assert client.incident.action.get_list(NUMBER) == []
-
     @pytest.mark.parametrize("write", [
         lambda c: c.incident.action.delete(NUMBER, UUID),
         lambda c: c.incident.unarchive(NUMBER),
@@ -141,3 +163,38 @@ class TestNoContent:
     def test_changes_still_report_success(self, topdesk, client, write):
         topdesk.answers = [(204, None)]
         assert write(client) == "Success"
+
+
+class TestPages:
+    """The pages of a query must never end up in the result of another query."""
+
+    def test_empty_last_page(self, topdesk, client):
+        topdesk.answers = [(206, PAGE), (204, None)]
+        assert client.incident.action.get_list(NUMBER) == PAGE
+        assert client.incident.action.get_list(NUMBER) == []
+
+    def test_error_on_a_later_page(self, topdesk, client):
+        """The caller gets the error instead of an incomplete list."""
+        topdesk.answers = [(206, PAGE), (500, {"message": "down"}), (200, [{"id": "3"}])]
+        assert client.incident.action.get_list(NUMBER).startswith("Server Error 500")
+        assert client.incident.action.get_list(NUMBER) == [{"id": "3"}]
+
+    def test_connection_lost_on_a_later_page(self, topdesk, client):
+        def connection_lost():
+            raise requests.ConnectionError("lost")
+        topdesk.answers = [(206, PAGE), connection_lost, (200, [{"id": "3"}])]
+        with pytest.raises(requests.ConnectionError):
+            client.incident.action.get_list(NUMBER)
+        assert client.incident.action.get_list(NUMBER) == [{"id": "3"}]
+
+    def test_two_queries_at_the_same_time(self, topdesk, client):
+        """FastMCP runs the tools in threads, so another query can run between two pages of the first one."""
+        other_results = []
+
+        def answer_after_another_query():
+            topdesk.answers = [(200, [{"id": "other"}])]
+            other_results.extend(client.incident.action.get_list(NUMBER))
+            return 200, [{"id": "3"}]
+        topdesk.answers = [(206, PAGE), answer_after_another_query]
+        assert client.incident.action.get_list(NUMBER) == PAGE + [{"id": "3"}]
+        assert other_results == [{"id": "other"}]

@@ -12,7 +12,6 @@ class connect:
     def __init__(self, topdesk_url, topdesk_username, topdesk_password):
         self._topdesk_url = topdesk_url
         self._credpair = (base64.b64encode((topdesk_username + ':' + topdesk_password).encode("utf-8"))).decode("utf-8")
-        self._partial_content_container = []
         self.incident = _incident.incident(self._topdesk_url, self._credpair)
         self.person = _person.person(self._topdesk_url, self._credpair)
         self.utils = _utils.utils(self._topdesk_url, self._credpair)
@@ -85,8 +84,7 @@ class connect:
             return self.utils.handle_topdesk_response(self.utils.put_to_topdesk("/tas/api/operatorgroups/id/{}".format(operatorgroup_id), self.utils.add_id_jsonbody(**kwargs)))
 
         def archive(self, operatorgroup_id, reason_id=None):
-            if reason_id:
-                param = {'id': reason_id}
+            param = {'id': reason_id} if reason_id else {}
             return self.utils.handle_topdesk_response(self.utils.put_to_topdesk("/tas/api/operatorgroups/id/{}/archive".format(operatorgroup_id), param))
 
         def unarchive(self, operatorgroup_id):

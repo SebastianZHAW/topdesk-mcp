@@ -218,7 +218,7 @@ class incident:
             param = {}
             if kwargs:
                 param = kwargs 
-            param['timespent'] =  timespent            
+            param['timeSpent'] = timespent
             if self.utils.is_valid_uuid(incident):    
                 return self.utils.handle_topdesk_response(self.utils.post_to_topdesk("/tas/api/incidents/id/{}/timespent".format(incident), param))
             else:

@@ -163,12 +163,11 @@ class TestUtils:
         
         mock_next_response = Mock()
         mock_request.return_value = mock_next_response
-        mock_handle.return_value = {"final": "result"}
+        mock_handle.return_value = [{"id": 3}]
         
-        utils_instance._partial_content_container = []
         result = utils_instance._handle_partial_content(mock_response)
         
-        assert len(utils_instance._partial_content_container) == 2
+        assert result == [{"id": 1}, {"id": 2}, {"id": 3}]
         mock_request.assert_called_once()
         mock_handle.assert_called_once()
 
@@ -327,12 +326,11 @@ class TestUtils:
             
             mock_next_response = Mock()
             mock_request.return_value = mock_next_response
-            mock_handle.return_value = {"final": "result"}
+            mock_handle.return_value = [{"id": 2}]
             
-            utils_instance._partial_content_container = []
             result = utils_instance._handle_partial_content(mock_response)
             
-            assert len(utils_instance._partial_content_container) == 1
+            assert result == [{"id": 1}, {"id": 2}]
 
     def test_handle_partial_content_existing_start_param(self, utils_instance, mock_response):
         """Test handling partial content with existing start parameter."""
@@ -346,7 +344,6 @@ class TestUtils:
             mock_request.return_value = mock_next_response
             mock_handle.return_value = {"final": "result"}
             
-            utils_instance._partial_content_container = []
             result = utils_instance._handle_partial_content(mock_response)
             
             mock_request.assert_called_once()
@@ -773,4 +770,3 @@ class TestUtils:
         assert result == [{"id": 1}, {"id": 2}, {"id": 3}]
         assert mock_get.call_count == 1
         assert "start=2" in mock_get.call_args[0][0]
-        assert utils_instance._partial_content_container == []

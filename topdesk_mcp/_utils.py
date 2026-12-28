@@ -14,7 +14,6 @@ class utils:
     def __init__(self, topdesk_url, credpair):
         self._topdesk_url = topdesk_url
         self._credpair = credpair
-        self._partial_content_container = []
         self._logger = logging.getLogger(__name__)
         # Set SSL verification based on environment variable
         self._ssl_verify = os.getenv('SSL_VERIFY', 'true').lower() != 'false'
@@ -247,35 +246,25 @@ class utils:
         """
         # Success (OK or Created)
         if response.status_code in (200, 201):
-            if not self._partial_content_container:
-                # Check if response is a file download (non-JSON content)
-                content_type = response.headers.get('Content-Type', '')
-                if content_type and 'application/json' not in content_type.lower():
-                    self._logger.debug(f"Received file download with Content-Type: {content_type}")
-                    # Return base64 encoding of binary content
-                    return {
-                        'content_type': content_type,
-                        'filename': self._get_filename_from_headers(response.headers),
-                        'base64_data': base64.b64encode(response.content).decode('utf-8')
-                    }
-                
-                if not response.text:
-                    return "Success"
-                return response.json()
-            else:
-                self._partial_content_container += response.json()
-                result = self._partial_content_container
-                self._partial_content_container = []
-                return result
+            # Check if response is a file download (non-JSON content)
+            content_type = response.headers.get('Content-Type', '')
+            if content_type and 'application/json' not in content_type.lower():
+                self._logger.debug(f"Received file download with Content-Type: {content_type}")
+                # Return base64 encoding of binary content
+                return {
+                    'content_type': content_type,
+                    'filename': self._get_filename_from_headers(response.headers),
+                    'base64_data': base64.b64encode(response.content).decode('utf-8')
+                }
+
+            if not response.text:
+                return "Success"
+            return response.json()
         # No Content
         if response.status_code == 204:
             self._logger.debug("status_code 204, message: No content")
-            if response.request.method != "GET":
-                return "Success"
-            # A query found nothing, or nothing more after the earlier pages
-            result = self._partial_content_container
-            self._partial_content_container = []
-            return result
+            # For a query it means that nothing was found, or nothing more after the earlier pages
+            return [] if response.request.method == "GET" else "Success"
         # Partial Content (pagination)
         if response.status_code == 206:
             return self._handle_partial_content(response)
@@ -291,7 +280,9 @@ class utils:
         return 'downloaded_file'
 
     def _handle_partial_content(self, response):
-        self._partial_content_container += response.json()
+        """Retrieves the remaining pages. Returns the entries of all pages, or the error if a page fails."""
+        # The tools run in threads and share this object, so it must not store the entries of a query.
+        entries = response.json()
         # Try to extract page_size and start from the URL
         page_size_match = re.search(r'page_size=(\d+)', response.url)
         page_size = int(page_size_match.group(1)) if page_size_match else 0
@@ -307,7 +298,8 @@ class utils:
             next_url = response.url
         # Remove base url for recursive call
         next_url = next_url.replace(self._topdesk_url, "")
-        return self.handle_topdesk_response(self.request_topdesk(next_url))
+        remaining = self.handle_topdesk_response(self.request_topdesk(next_url))
+        return entries + remaining if isinstance(remaining, list) else remaining
     
     def _handle_client_error(self, response):
         """
