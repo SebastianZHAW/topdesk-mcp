@@ -20,11 +20,9 @@ class incident:
         self._logger.debug("Incident class initialized with URL: %s", self._topdesk_url)
 
     def get(self, incident):
-        if self.utils.is_valid_uuid(incident):
-            return self.utils.handle_topdesk_response(self.utils.request_topdesk("/tas/api/incidents/id/{}".format(incident)))
-        else:
-            return self.utils.handle_topdesk_response(self.utils.request_topdesk("/tas/api/incidents/number/{}".format(incident)))
-        
+        """Retrieves an incident with all fields, or a dictionary with 'error'."""
+        return self.utils.get_one(self.utils.incident_uri(incident))
+
     def get_concise(self, incident):
         """
         Retrieves a concise version of the incident details, including only essential fields.
@@ -33,11 +31,13 @@ class incident:
             incident: The incident UUID or number
             
         Returns:
-            A dictionary containing only the most relevant incident fields
+            A dictionary containing only the most relevant incident fields, or with 'error'
         """
         # Get full incident data
         full_incident = self.get(incident)
-        
+        if 'error' in full_incident:
+            return full_incident
+
         # Create concise version with only desired fields
         concise_fields = [
             'id', 'status', 'number', 'request', 'caller', 'briefDescription',
@@ -115,16 +115,14 @@ class incident:
         return self.utils.build_page('incidents', incidents, start, response.status_code == 206, max_bytes)
 
     def deescalate(self, incident, reason_id=None):
-        if reason_id:
-            param = {'id': reason_id}
+        param = {'id': reason_id} if reason_id else {}
         if self.utils.is_valid_uuid(incident):    
             return self.utils.handle_topdesk_response(self.utils.put_to_topdesk("/tas/api/incidents/id/{}/deescalate".format(incident), param))
         else:
             return self.utils.handle_topdesk_response(self.utils.put_to_topdesk("/tas/api/incidents/number/{}/deescalate".format(incident), param))
 
     def escalate(self, incident, reason_id=None):
-        if reason_id:
-            param = {'id': reason_id}
+        param = {'id': reason_id} if reason_id else {}
         if self.utils.is_valid_uuid(incident):    
             return self.utils.handle_topdesk_response(self.utils.put_to_topdesk("/tas/api/incidents/id/{}/escalate".format(incident), param))
         else:
@@ -244,9 +242,6 @@ class incident:
 
         def _get_all(self, incident):
             attachment_list = self.get_list(incident)
-            # 204 No Content (no attachments) is returned as the string "Success"
-            if attachment_list == "Success":
-                return []
             # Error responses (4xx/5xx) are returned as message strings
             if not isinstance(attachment_list, list):
                 raise RuntimeError("Could not retrieve attachments for incident {}: {}".format(incident, attachment_list))
@@ -425,8 +420,7 @@ class incident:
             return self.utils.handle_topdesk_response(self.utils.put_to_topdesk("/tas/api/incidents/number/{}".format(incident), self.utils.add_id_jsonbody(**kwargs)))
 
     def archive(self, incident, reason_id=None):
-        if reason_id:
-            param = {'id': reason_id}
+        param = {'id': reason_id} if reason_id else {}
         if self.utils.is_valid_uuid(incident):    
             return self.utils.handle_topdesk_response(self.utils.put_to_topdesk("/tas/api/incidents/id/{}/archive".format(incident), param))
         else:

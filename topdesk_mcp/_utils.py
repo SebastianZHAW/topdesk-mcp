@@ -270,7 +270,12 @@ class utils:
         # No Content
         if response.status_code == 204:
             self._logger.debug("status_code 204, message: No content")
-            return "Success"
+            if response.request.method != "GET":
+                return "Success"
+            # A query found nothing, or nothing more after the earlier pages
+            result = self._partial_content_container
+            self._partial_content_container = []
+            return result
         # Partial Content (pagination)
         if response.status_code == 206:
             return self._handle_partial_content(response)
