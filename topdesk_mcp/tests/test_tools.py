@@ -1,8 +1,12 @@
 import asyncio
+import contextlib
 import importlib
 import json
 import pytest
+import re
 import requests
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from urllib.parse import urlparse
@@ -19,18 +23,20 @@ PAGE = [{"id": "1"}, {"id": "2"}]
 class FakeTopdesk:
     """
     Stands in for the network: records every request and returns the prepared answers, the last one repeatedly.
-    An answer is a status code with a body, or a function that returns both.
+    An answer is a status code with a body, or a function that gets the request and returns both.
     """
 
     def __init__(self):
         self.answers = []
         self.requests = []
+        self.urls = []
 
     def send(self, request):
         body = json.loads(request.body) if request.body else None
         self.requests.append((request.method, urlparse(request.url).path, body))
+        self.urls.append(request.url)
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
-        status_code, body = answer() if callable(answer) else answer
+        status_code, body = answer(request) if callable(answer) else answer
         response = requests.Response()
         response.status_code = status_code
         response.url = request.url
@@ -165,36 +171,62 @@ class TestNoContent:
         assert write(client) == "Success"
 
 
+def connection_lost(request):
+    raise requests.ConnectionError("lost")
+
+
 class TestPages:
-    """The pages of a query must never end up in the result of another query."""
+    """All entries of a query must arrive, and none of them in the result of another query."""
 
-    def test_empty_last_page(self, topdesk, client):
-        topdesk.answers = [(206, PAGE), (204, None)]
+    @pytest.mark.parametrize("read", [
+        lambda c: c.incident.action.get_list(NUMBER),                     # page_size=100
+        lambda c: c.operator.get_operatorgroups(UUID),                    # no parameters at all
+        lambda c: c.person.get_list(page_size=None, query="surName==a"),  # only other parameters
+    ])
+    def test_next_page_starts_after_the_received_entries(self, topdesk, client, read):
+        topdesk.answers = [(206, PAGE), (206, [{"id": "3"}]), (200, [{"id": "4"}])]
+        assert [entry['id'] for entry in read(client)] == ["1", "2", "3", "4"]
+        assert [re.findall(r"[?&]start=(\d+)", url) for url in topdesk.urls] == [[], ["2"], ["3"]]
+
+    @pytest.mark.parametrize("last_answer", [(204, None), (200, []), (206, [])])
+    def test_empty_last_page(self, topdesk, client, last_answer):
+        topdesk.answers = [(206, PAGE), last_answer, (200, [{"id": "not requested"}])]
         assert client.incident.action.get_list(NUMBER) == PAGE
-        assert client.incident.action.get_list(NUMBER) == []
+        assert len(topdesk.requests) == 2
 
-    def test_error_on_a_later_page(self, topdesk, client):
-        """The caller gets the error instead of an incomplete list."""
-        topdesk.answers = [(206, PAGE), (500, {"message": "down"}), (200, [{"id": "3"}])]
-        assert client.incident.action.get_list(NUMBER).startswith("Server Error 500")
-        assert client.incident.action.get_list(NUMBER) == [{"id": "3"}]
-
-    def test_connection_lost_on_a_later_page(self, topdesk, client):
-        def connection_lost():
-            raise requests.ConnectionError("lost")
-        topdesk.answers = [(206, PAGE), connection_lost, (200, [{"id": "3"}])]
-        with pytest.raises(requests.ConnectionError):
+    def test_repeated_page_is_an_error(self, topdesk, client):
+        """If TOPdesk ignored 'start', the query would otherwise never end."""
+        topdesk.answers = [(206, PAGE), (206, PAGE), (200, [])]
+        with pytest.raises(RuntimeError, match="same page"):
             client.incident.action.get_list(NUMBER)
-        assert client.incident.action.get_list(NUMBER) == [{"id": "3"}]
+
+    def test_failed_page_is_reported_instead_of_an_incomplete_list(self, topdesk, client):
+        topdesk.answers = [(206, PAGE), (500, {"message": "down"})]
+        assert client.incident.action.get_list(NUMBER).startswith("Server Error 500")
+
+    @pytest.mark.parametrize("interruption", [(500, {"message": "down"}), connection_lost])
+    @pytest.mark.parametrize("answer, read, result", [
+        ((204, None), lambda c: c.person.get_list(), []),
+        ((200, [{"id": "3"}]), lambda c: c.person.get_list(), [{"id": "3"}]),
+        ((200, {"id": "3"}), lambda c: c.person.get(UUID), {"id": "3"}),
+    ])
+    def test_interrupted_query_leaves_nothing_behind(self, topdesk, client, interruption, answer, read, result):
+        topdesk.answers = [(206, PAGE), interruption, answer]
+        with contextlib.suppress(requests.ConnectionError):
+            client.person.get_list()
+        assert read(client) == result
 
     def test_two_queries_at_the_same_time(self, topdesk, client):
-        """FastMCP runs the tools in threads, so another query can run between two pages of the first one."""
-        other_results = []
+        """FastMCP runs the tools in threads. Here, both queries have their first page before one gets its second."""
+        both_have_their_first_page = threading.Barrier(2, timeout=10)
 
-        def answer_after_another_query():
-            topdesk.answers = [(200, [{"id": "other"}])]
-            other_results.extend(client.incident.action.get_list(NUMBER))
-            return 200, [{"id": "3"}]
-        topdesk.answers = [(206, PAGE), answer_after_another_query]
-        assert client.incident.action.get_list(NUMBER) == PAGE + [{"id": "3"}]
-        assert other_results == [{"id": "other"}]
+        def answer(request):
+            incident = urlparse(request.url).path.split("/")[-2]
+            if "start=" not in request.url:
+                return 206, [{"id": incident + "1"}, {"id": incident + "2"}]
+            both_have_their_first_page.wait()
+            return 200, [{"id": incident + "3"}]
+        topdesk.answers = [answer]
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(client.incident.action.get_list, ["A", "B"]))
+        assert [[entry['id'] for entry in result] for result in results] == [["A1", "A2", "A3"], ["B1", "B2", "B3"]]

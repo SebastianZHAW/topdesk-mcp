@@ -282,24 +282,29 @@ class utils:
     def _handle_partial_content(self, response):
         """Retrieves the remaining pages. Returns the entries of all pages, or the error if a page fails."""
         # The tools run in threads and share this object, so it must not store the entries of a query.
-        entries = response.json()
-        # Try to extract page_size and start from the URL
-        page_size_match = re.search(r'page_size=(\d+)', response.url)
-        page_size = int(page_size_match.group(1)) if page_size_match else 0
-        start_match = re.search(r'start=(\d+)', response.url)
-        current_start = int(start_match.group(1)) if start_match else 0
-        new_start = current_start + page_size if page_size else 0
-        # Update or add start param
-        if 'start=' in response.url:
-            next_url = re.sub(r'start=\d+', f'start={new_start}', response.url)
-        elif page_size:
-            next_url = re.sub(r'(page_size=\d+)', f"\\1&start={page_size}", response.url)
-        else:
-            next_url = response.url
-        # Remove base url for recursive call
-        next_url = next_url.replace(self._topdesk_url, "")
-        remaining = self.handle_topdesk_response(self.request_topdesk(next_url))
+        entries = []
+        while response.status_code == 206:
+            page = response.json()
+            if not page:
+                return entries
+            if page == entries[-len(page):]:
+                # TOPdesk ignores 'start' for this query, so it would never end.
+                raise RuntimeError("TOPdesk has more entries, but returned the same page again.")
+            entries += page
+            response = self.request_topdesk(self._next_page_uri(response.url, len(page)))
+        remaining = self.handle_topdesk_response(response)
         return entries + remaining if isinstance(remaining, list) else remaining
+
+    def _next_page_uri(self, url, received):
+        """
+        URI of the page after the one with this URL. 'start' is the number of entries to skip. It follows from the
+        entries received, because TOPdesk may return fewer than requested and not every URL contains a page_size.
+        """
+        uri, found = re.subn(r'([?&]start=)(\d+)', lambda match: match[1] + str(int(match[2]) + received), url)
+        if not found:
+            uri += "{}start={}".format("&" if "?" in uri else "?", received)
+        # request_topdesk adds the base URL again
+        return uri.replace(self._topdesk_url, "")
     
     def _handle_client_error(self, response):
         """
