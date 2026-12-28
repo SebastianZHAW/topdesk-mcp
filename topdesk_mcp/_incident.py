@@ -179,7 +179,8 @@ class incident:
             self._logger = logging.getLogger(__name__)
             self._logger.debug("TOPdesk API request object initialised.")
 
-        def get_list(self, incident, inlineimages=False, non_api_attachments_url=False, page_size=100):
+        # The API allows at most 10 user requests per page.
+        def get_list(self, incident, inlineimages=False, non_api_attachments_url=False, page_size=10):
             ext_uri= { 'inlineimages': inlineimages, 'non_api_attachments_url': non_api_attachments_url }
             if self.utils.is_valid_uuid(incident):
                 return self.utils.handle_topdesk_response(self.utils.request_topdesk("/tas/api/incidents/id/{}/requests".format(incident), page_size=page_size, extended_uri=ext_uri))

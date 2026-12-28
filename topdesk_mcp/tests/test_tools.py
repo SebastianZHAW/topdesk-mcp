@@ -9,7 +9,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from topdesk_mcp import _topdesk_sdk
 
 UUID = "0a1b2c3d-1111-2222-3333-444455556666"
@@ -187,6 +187,20 @@ class TestPages:
         topdesk.answers = [(206, PAGE), (206, [{"id": "3"}]), (200, [{"id": "4"}])]
         assert [entry['id'] for entry in read(client)] == ["1", "2", "3", "4"]
         assert [re.findall(r"[?&]start=(\d+)", url) for url in topdesk.urls] == [[], ["2"], ["3"]]
+
+    def test_all_user_requests_despite_the_smaller_pages(self, topdesk, client):
+        """The API allows at most 10 user requests per page, but 100 actions."""
+        user_requests = [{"id": str(number)} for number in range(25)]
+
+        def answer(request):
+            query = parse_qs(urlparse(request.url).query)
+            page_size, start = int(query['page_size'][0]), int(query.get('start', ["0"])[0])
+            if page_size > 10:
+                return 400, {"message": "page_size is too large"}
+            return 206 if start + page_size < 25 else 200, user_requests[start:start + page_size]
+        topdesk.answers = [answer]
+        assert client.incident.request.get_list(NUMBER) == user_requests
+        assert len(topdesk.requests) == 3
 
     @pytest.mark.parametrize("last_answer", [(204, None), (200, []), (206, [])])
     def test_empty_last_page(self, topdesk, client, last_answer):
